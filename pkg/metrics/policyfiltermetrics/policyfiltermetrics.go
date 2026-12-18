@@ -7,6 +7,8 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/cilium/tetragon/pkg/metrics"
 	"github.com/cilium/tetragon/pkg/metrics/consts"
 )
@@ -100,10 +102,31 @@ var (
 		"The total number of operations when the container image was missing in the OCI hook",
 		nil, nil, nil,
 	), nil)
+
+	// ReconcileFailuresMetrics counts reconcile rounds that ended with failures
+	// (a pod handler error or a container registration failure during the
+	// round). Reconcile failing silently would bring back the ~10h auditing
+	// gap, so this counters feeds an alert.
+	PolicyFilterReconcileFailuresMetrics = metrics.MustNewCounter(metrics.NewOpts(
+		consts.MetricsNamespace, "", "policyfilter_reconcile_failures_total",
+		"The total number of policyfilter reconcile rounds that ended with failures. Includes pod handler errors and container cgroup id lookup failures registered during the round.",
+		nil, nil, nil,
+	), nil)
+
+	// ReconcileBackoffContainersMetrics is the gauge of containers currently
+	// in backoff due to consecutive cgroup id lookup failures. These
+	// containers are skipped by reconcile rounds without a WARN and without
+	// counting as a round failure, so they need their own alert.
+	PolicyFilterReconcileBackoffContainersMetrics = metrics.MustNewGauge(metrics.NewOpts(
+		consts.MetricsNamespace, "", "policyfilter_reconcile_backoff_containers",
+		"The number of containers currently in reconcile backoff due to consecutive container cgroup id lookup failures.",
+		nil, nil, nil,
+	), nil)
 )
 
 func RegisterMetrics(group metrics.Group) {
-	group.MustRegister(PolicyFilterOpMetrics, PolicyFilterHookContainerNameMissingMetrics, PolicyFilterHookContainerImageMissingMetrics)
+	group.MustRegister(PolicyFilterOpMetrics, PolicyFilterHookContainerNameMissingMetrics, PolicyFilterHookContainerImageMissingMetrics,
+		PolicyFilterReconcileFailuresMetrics, PolicyFilterReconcileBackoffContainersMetrics)
 }
 
 func OpInc(subsys Subsys, op Operation, err string) {
@@ -116,4 +139,20 @@ func ContNameMissInc() {
 
 func ContImageMissInc() {
 	PolicyFilterHookContainerImageMissingMetrics.WithLabelValues().Inc()
+}
+
+func ReconcileFailuresInc() {
+	GetReconcileFailures().Inc()
+}
+
+func ReconcileBackoffContainersSet(n int) {
+	GetReconcileBackoffContainers().Set(float64(n))
+}
+
+func GetReconcileFailures() prometheus.Counter {
+	return PolicyFilterReconcileFailuresMetrics.WithLabelValues()
+}
+
+func GetReconcileBackoffContainers() prometheus.Gauge {
+	return PolicyFilterReconcileBackoffContainersMetrics.WithLabelValues()
 }

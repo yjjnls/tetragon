@@ -62,6 +62,16 @@ func initK8s(ctx context.Context) (watcher.PodAccessor, error) {
 						if err := pfState.RegisterPodHandlers(podEvents); err != nil {
 							return nil, err
 						}
+						// Start the periodic reconcile of pod container
+						// registration: re-process every pod from the informer
+						// store through the idempotent UpdatePod path so that
+						// containers whose registration raced with cgroup
+						// creation ("failed to find cgroup id") are registered
+						// within minutes instead of waiting for the next
+						// informer resync. See pkg/policyfilter/reconcile.go.
+						if starter, ok := pfState.(policyfilter.ReconcileStarter); ok {
+							starter.StartReconcile(ctx, controllerManager.ReconcilePodSource())
+						}
 					} else {
 						log.Warn("failed to get policyfilter state", logfields.Error, pfErr)
 					}

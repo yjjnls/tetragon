@@ -104,6 +104,10 @@ type config struct {
 	EnablePolicyFilter          bool
 	EnablePolicyFilterCgroupMap bool
 	EnablePolicyFilterDebug     bool
+	// PolicyFilterReconcileInterval is the period of the background
+	// reconciliation loop that re-registers pod containers whose policyfilter
+	// registration raced with cgroup creation. Zero means the default (5m).
+	PolicyFilterReconcileInterval time.Duration
 
 	EnablePidSetFilter bool
 

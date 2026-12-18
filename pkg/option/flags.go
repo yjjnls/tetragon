@@ -111,9 +111,10 @@ const (
 
 	KeyReleasePinnedBPF = "release-pinned-bpf"
 
-	KeyEnablePolicyFilter          = "enable-policy-filter"
-	KeyEnablePolicyFilterCgroupMap = "enable-policy-filter-cgroup-map"
-	KeyEnablePolicyFilterDebug     = "enable-policy-filter-debug"
+	KeyEnablePolicyFilter            = "enable-policy-filter"
+	KeyEnablePolicyFilterCgroupMap   = "enable-policy-filter-cgroup-map"
+	KeyEnablePolicyFilterDebug       = "enable-policy-filter-debug"
+	KeyPolicyFilterReconcileInterval = "policy-filter-reconcile-interval"
 
 	KeyEnablePidSetFilter = "enable-pid-set-filter"
 
@@ -312,6 +313,7 @@ func ReadAndSetFlags() error {
 	Config.EnablePolicyFilter = viper.GetBool(KeyEnablePolicyFilter)
 	Config.EnablePolicyFilterCgroupMap = viper.GetBool(KeyEnablePolicyFilterCgroupMap)
 	Config.EnablePolicyFilterDebug = viper.GetBool(KeyEnablePolicyFilterDebug)
+	Config.PolicyFilterReconcileInterval = viper.GetDuration(KeyPolicyFilterReconcileInterval)
 	Config.EnableMsgHandlingLatency = viper.GetBool(KeyEnableMsgHandlingLatency)
 
 	Config.EnablePidSetFilter = viper.GetBool(KeyEnablePidSetFilter)
@@ -626,6 +628,10 @@ func AddFlags(flags *pflag.FlagSet) {
 	flags.Bool(KeyEnablePolicyFilter, false, "Enable policy filter code")
 	flags.Bool(KeyEnablePolicyFilterCgroupMap, false, "Enable cgroup mappings for policy filter maps")
 	flags.Bool(KeyEnablePolicyFilterDebug, false, "Enable policy filter debug messages")
+	// Period of the policyfilter reconcile loop that re-registers pod
+	// containers whose registration raced with cgroup creation. Zero means
+	// the default (5m).
+	flags.Duration(KeyPolicyFilterReconcileInterval, 5*time.Minute, "Interval for the policyfilter periodic reconcile of pod container registration (default 5m)")
 
 	// Provide option to enable the pidSet export filters.
 	flags.Bool(KeyEnablePidSetFilter, false, "Enable pidSet export filters. Not recommended for production use")

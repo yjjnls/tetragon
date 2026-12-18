@@ -34,6 +34,7 @@ import (
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/logger/logfields"
 	"github.com/cilium/tetragon/pkg/manager/events"
+	"github.com/cilium/tetragon/pkg/policyfilter"
 	"github.com/cilium/tetragon/pkg/reader/node"
 	"github.com/cilium/tetragon/pkg/watcher"
 )
@@ -43,6 +44,18 @@ var (
 	manager             *ControllerManager
 	_                   watcher.PodAccessor = (*ControllerManager)(nil)
 )
+
+// cacheResyncPeriod is the resync period for the controller-runtime cache that
+// backs the pod informer (and other watches). It is reduced from the 10h
+// default to 1h so that pod re-sync replays re-process failed policyfilter
+// container registrations (idempotent via containerExists) within an hour
+// instead of ~10h. TracingPolicy reconcilers are gated by
+// GenerationChangedPredicate and the Node watch by LabelChangedPredicate, so
+// resync replays do not trigger policy reloads. Resync is a local cache replay
+// and does not produce API server load.
+// NB: the v0.25.2 top-level ctrl.Options has no SyncPeriod field: the value
+// must be set on cmCache.Options (cacheOptions below).
+var cacheResyncPeriod = time.Hour
 
 // ControllerManager is responsible for running controller-runtime controllers,
 // and interacting with Kubernetes API server in general. If you need to interact
@@ -75,6 +88,7 @@ func newControllerManager() (*ControllerManager, error) {
 	utilruntime.Must(v1alpha1.AddToScheme(scheme))
 	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))
 	cacheOptions := cmCache.Options{
+		SyncPeriod: &cacheResyncPeriod,
 		ByObject: map[client.Object]cmCache.ByObject{
 			&corev1.Pod{}: {
 				Field: fields.OneTermEqualSelector("spec.nodeName", node.GetNodeName()),
@@ -411,6 +425,51 @@ func (cm *ControllerManager) FindPod(podID string) (*corev1.Pod, error) {
 
 func (cm *ControllerManager) FindMirrorPod(hash string) (*corev1.Pod, error) {
 	return watcher.FindMirrorPod(hash, cm.podInformer)
+}
+
+// ReconcilePodSource returns the policyfilter.PodSource accessor backed by the
+// pod informer store. The policyfilter periodic reconcile uses it to list all
+// pods (data source of a reconcile round, no API server requests) and to
+// re-validate each pod under the policyfilter state lock (deletion race guard).
+func (cm *ControllerManager) ReconcilePodSource() policyfilter.PodSource {
+	return &podInformerSource{informer: cm.podInformer}
+}
+
+type podInformerSource struct {
+	informer cache.SharedIndexInformer
+}
+
+// ListPods returns all pods currently present in the pod informer store.
+func (s *podInformerSource) ListPods() []*corev1.Pod {
+	var pods []*corev1.Pod
+	for _, obj := range s.informer.GetStore().List() {
+		if pod, ok := obj.(*corev1.Pod); ok {
+			pods = append(pods, pod)
+		}
+	}
+	return pods
+}
+
+// GetPodByUID returns the pod with the given UID currently present in the pod
+// informer store, or nil if the pod is not (or no longer) present.
+func (s *podInformerSource) GetPodByUID(podUID types.UID) *corev1.Pod {
+	podID := string(podUID)
+	objs, err := s.informer.GetIndexer().ByIndex(watcher.PodIdx, podID)
+	if err == nil {
+		for _, obj := range objs {
+			if pod, ok := obj.(*corev1.Pod); ok && pod.UID == podUID {
+				return pod
+			}
+		}
+	}
+
+	// The index may not be populated yet: fall back to walking the store.
+	for _, obj := range s.informer.GetStore().List() {
+		if pod, ok := obj.(*corev1.Pod); ok && pod.UID == podUID {
+			return pod
+		}
+	}
+	return nil
 }
 
 // newControllerManagerWithRetry attempts to create a new ControllerManager instance with retry logic.

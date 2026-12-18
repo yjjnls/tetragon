@@ -232,6 +232,15 @@ type state struct {
 	pfMap PfMap
 
 	cgidFinder cgidFinder
+
+	// reconcileCfg configures the periodic reconcile loop and the
+	// fs-traversal guard (see reconcile.go).
+	reconcileCfg ReconcileConfig
+
+	// cgFindTracker accounts the findCgroupID failures at the common
+	// addPodContainers entry (fs-traversal guard and WARN dedup). It has its
+	// own lock and is never accessed under state.mu assumptions.
+	cgFindTracker *cgFindTracker
 }
 
 // New creates a new State of the policy filter code. Callers should call Close() to release
@@ -253,10 +262,13 @@ func newState(
 	enableCgroupMap bool,
 ) (*state, error) {
 	var err error
+	reconcileCfg := reconcileConfigFromOption()
 	ret := &state{
-		log:         log,
-		cgidFinder:  cgidFinder,
-		DebugLogger: logger.NewDebugLogger(log, option.Config.EnablePolicyFilterDebug),
+		log:           log,
+		cgidFinder:    cgidFinder,
+		DebugLogger:   logger.NewDebugLogger(log, option.Config.EnablePolicyFilterDebug),
+		reconcileCfg:  reconcileCfg,
+		cgFindTracker: newCgFindTracker(reconcileCfg),
 	}
 
 	ret.pfMap, err = newPfMap(enableCgroupMap)
@@ -514,15 +526,35 @@ func (m *state) addPodContainers(pod *podInfo, containerIDs []string,
 		}
 
 		if cgIDptr == nil {
-			cgid, err := m.cgidFinder.findCgroupID(pod.id, contID)
-			if err != nil {
-				// error: skip this container id
-				m.log.Warn("failed to find cgroup id. Skipping container.",
-					logfields.Error, err,
+			// fs-traversal guard: get a failure budget slot or check backoff
+			// before calling findCgroupID. This is the common entry of the
+			// reconcile ticker and informer resync replays: both go through
+			// addPodContainers, so the budget and backoff account for both.
+			if !m.cgFindTracker.canAttempt(pod.id, contID) {
+				m.DebugLogWithCallers(4).Info("addPodContainers: findCgroupID deferred (backoff or budget), skipping container",
 					"pod-id", pod.id,
 					"container-id", contID)
 				continue
 			}
+			cgid, err := m.cgidFinder.findCgroupID(pod.id, contID)
+			if err != nil {
+				// error: skip this container id
+				m.cgFindTracker.recordFailure(pod.id, contID)
+				if m.cgFindTracker.allowWarn(pod.id, contID) {
+					m.log.Warn("failed to find cgroup id. Skipping container.",
+						logfields.Error, err,
+						"pod-id", pod.id,
+						"container-id", contID)
+				} else {
+					// log guard: this container already warned recently
+					m.DebugLogWithCallers(4).Info("failed to find cgroup id (deduplicated). Skipping container.",
+						logfields.Error, err,
+						"pod-id", pod.id,
+						"container-id", contID)
+				}
+				continue
+			}
+			m.cgFindTracker.recordSuccess(pod.id, contID)
 			cgIDptr = &cgid
 		}
 
@@ -835,6 +867,14 @@ func (m *state) UpdatePod(podID PodID, namespace string, podLabels labels.Labels
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	return m.updatePodLocked(podID, namespace, podLabels, containerIDs, containerInfo)
+}
+
+// updatePodLocked implements UpdatePod without taking state.mu. Callers must
+// hold m.mu, which allows the reconcile path (reconcilePodHandler) to run
+// the store re-validation and the update in the same critical section.
+func (m *state) updatePodLocked(podID PodID, namespace string, podLabels labels.Labels,
+	containerIDs []string, containerInfo []podhelpers.ContainerInfo) error {
 	dlog := m.DebugLogWithCallers(4).With(
 		"pod-id", podID,
 		"namespace", namespace,

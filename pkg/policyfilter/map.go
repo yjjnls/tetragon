@@ -477,12 +477,17 @@ func (m polMap) addCgroupIDs(cgIDs []CgroupID) error {
 func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
 	rmRevCgIDs := []CgroupID{}
 	for i, cgID := range cgIDs {
-		if err := m.Inner.Delete(&cgID); err != nil {
+		err := m.Inner.Delete(&cgID)
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return &batchError{
 				SuccCount: i,
 				err:       fmt.Errorf("failed to delete items from policy map (cgroup id: %d): %w", cgID, err),
 			}
 		}
+		// NB: a missing key (ENOENT) is exactly the stale (dead) key case.
+		// Do not abort the batch: continue cleaning up the remaining keys and
+		// make sure the reverse cgroup map is cleaned below, otherwise dead
+		// keys accumulate in both maps.
 		rmRevCgIDs = append(rmRevCgIDs, cgID)
 	}
 
@@ -505,7 +510,17 @@ func (m polMap) delCgroupIDs(polID PolicyID, cgIDs []CgroupID) error {
 
 		var zero uint8
 		if err := inMap.Lookup(polID, &zero); err != nil {
+			// polID is not present in the reverse inner map. If the inner map
+			// is empty, the outer entry is a stale (dead) key: remove it.
+			// Otherwise other policies still reference this cgroup: keep it.
+			sz, err := getMapSize(inMap)
 			inMap.Close()
+			if err != nil {
+				return fmt.Errorf("error getting inner map size: %w", err)
+			}
+			if sz == 0 {
+				m.cgroupMap.Delete(cgID)
+			}
 			continue
 		}
 
