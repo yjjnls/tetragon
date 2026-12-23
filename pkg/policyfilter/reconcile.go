@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 	"uuid"
@@ -49,11 +50,18 @@ import (
 //     informer resync replays): per window (the reconcile interval) at most
 //     FailureBudget failing containers are processed, the rest is deferred to
 //     the next window, and a container with BackoffThreshold consecutive
-//     failures is backed off for BackoffDuration.
+//     failures is backed off on an exponential ladder (BackoffLadder, capped
+//     at BackoffDuration) and retried by the fast retry tick (RetryInterval).
 //
 //  3. log guard: the "failed to find cgroup id" WARN is deduplicated per
 //     container so that reconcile rounds and resync replays do not flood the
 //     logs every interval.
+//
+// In addition to the full reconcile round ticker (Interval), the loop runs a
+// fast retry ticker (RetryInterval): it reprocesses only the containers whose
+// findCgroupID failed and whose backoff expired, so the seconds-wide race
+// between the pod event and the container cgroup creation is closed without
+// waiting for the next round.
 
 const (
 	// DefaultReconcileInterval is the default period between reconcile rounds.
@@ -66,10 +74,27 @@ const (
 	defaultBackoffThreshold = 3
 	// defaultBackoffDuration is how long a container stays in backoff.
 	defaultBackoffDuration = 30 * time.Minute
+	// defaultRetryInterval is the period of the fast retry tick that
+	// reprocesses the failed containers whose backoff expired.
+	defaultRetryInterval = 5 * time.Second
 	// defaultWarnInterval is the per-container dedup window for the
 	// "failed to find cgroup id" WARN.
 	defaultWarnInterval = 30 * time.Minute
 )
+
+// defaultBackoffLadder is the exponential backoff ladder applied to a
+// container that reached the consecutive failure threshold: the first
+// backoff is short (the cgroup of a freshly started container is usually
+// visible within seconds) and each further consecutive failure moves one
+// step up, capped at defaultBackoffDuration.
+var defaultBackoffLadder = []time.Duration{
+	30 * time.Second,
+	1 * time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	30 * time.Minute,
+}
 
 // ReconcileConfig configures the reconcile loop and the fs-traversal guard.
 type ReconcileConfig struct {
@@ -85,6 +110,14 @@ type ReconcileConfig struct {
 	BackoffThreshold int
 	// BackoffDuration is how long a container stays in backoff.
 	BackoffDuration time.Duration
+	// BackoffLadder is the exponential backoff ladder: entry i is the backoff
+	// after BackoffThreshold+i consecutive failures (the last entry repeats,
+	// clamped by BackoffDuration). An empty ladder means the constant
+	// BackoffDuration.
+	BackoffLadder []time.Duration
+	// RetryInterval is the period of the fast retry tick that reprocesses the
+	// failed containers whose backoff expired.
+	RetryInterval time.Duration
 	// WarnInterval is the per-container dedup window for the cgroup lookup
 	// failure WARN.
 	WarnInterval time.Duration
@@ -97,6 +130,8 @@ func DefaultReconcileConfig() ReconcileConfig {
 		FailureBudget:    defaultFailureBudget,
 		BackoffThreshold: defaultBackoffThreshold,
 		BackoffDuration:  defaultBackoffDuration,
+		BackoffLadder:    defaultBackoffLadder,
+		RetryInterval:    defaultRetryInterval,
 		WarnInterval:     defaultWarnInterval,
 	}
 }
@@ -156,6 +191,10 @@ type cgFindTracker struct {
 
 	failures map[string]*cgFindState
 	lastWarn map[string]time.Time
+	// deferredNow holds the containers deferred by the failure budget in the
+	// current window; it is cleared when the window rolls over. The gauge
+	// tetragon_policyfilter_reconcile_deferred_containers reports its size.
+	deferredNow map[string]bool
 
 	// counters, mainly for tests
 	attempts int
@@ -164,11 +203,12 @@ type cgFindTracker struct {
 
 func newCgFindTracker(cfg ReconcileConfig) *cgFindTracker {
 	return &cgFindTracker{
-		now:      time.Now,
-		cfg:      cfg,
-		budget:   cfg.FailureBudget,
-		failures: make(map[string]*cgFindState),
-		lastWarn: make(map[string]time.Time),
+		now:         time.Now,
+		cfg:         cfg,
+		budget:      cfg.FailureBudget,
+		failures:    make(map[string]*cgFindState),
+		lastWarn:    make(map[string]time.Time),
+		deferredNow: make(map[string]bool),
 	}
 }
 
@@ -186,6 +226,9 @@ func (t *cgFindTracker) refillLocked(now time.Time) {
 	if now.Sub(t.windowEnd) >= 0 {
 		t.budget = t.cfg.FailureBudget
 		t.windowEnd = now.Add(t.cfg.Interval)
+		// deferrals are accounted per window: the deferred containers are
+		// retried (or re-deferred) in the new window
+		t.deferredNow = make(map[string]bool)
 	}
 }
 
@@ -207,6 +250,7 @@ func (t *cgFindTracker) canAttempt(podID PodID, containerID string) bool {
 	}
 	if t.budget <= 0 {
 		t.deferred++
+		t.deferredNow[key] = true
 		return false
 	}
 	t.attempts++
@@ -235,8 +279,31 @@ func (t *cgFindTracker) recordFailure(podID PodID, containerID string) {
 	st.consecutive++
 	st.lastFailure = now
 	if st.consecutive >= t.cfg.BackoffThreshold {
-		st.backoffUntil = now.Add(t.cfg.BackoffDuration)
+		st.backoffUntil = now.Add(t.backoffDurationLocked(st.consecutive))
 	}
+}
+
+// backoffDurationLocked returns the backoff to apply after the given number
+// of consecutive failures: the exponential BackoffLadder entry at level
+// (consecutive - BackoffThreshold), the last entry repeating, clamped by
+// BackoffDuration. An empty ladder falls back to the constant BackoffDuration.
+// It must be called with t.mu held.
+func (t *cgFindTracker) backoffDurationLocked(consecutive int) time.Duration {
+	if len(t.cfg.BackoffLadder) == 0 {
+		return t.cfg.BackoffDuration
+	}
+	level := consecutive - t.cfg.BackoffThreshold
+	if level < 0 {
+		level = 0
+	}
+	if level >= len(t.cfg.BackoffLadder) {
+		level = len(t.cfg.BackoffLadder) - 1
+	}
+	d := t.cfg.BackoffLadder[level]
+	if d > t.cfg.BackoffDuration {
+		d = t.cfg.BackoffDuration
+	}
+	return d
 }
 
 // recordSuccess resets the bookkeeping of a container whose findCgroupID
@@ -246,6 +313,11 @@ func (t *cgFindTracker) recordSuccess(podID PodID, containerID string) {
 	defer t.mu.Unlock()
 
 	key := cgFindKey(podID, containerID)
+	if _, ok := t.failures[key]; ok {
+		// the container had a recorded failure: this success repaired it
+		// through a retry, make it observable
+		policyfiltermetrics.ReconcileReregistrationsInc()
+	}
 	delete(t.failures, key)
 	delete(t.lastWarn, key)
 }
@@ -288,6 +360,47 @@ func (t *cgFindTracker) backoffCount() int {
 	return n
 }
 
+// deferredCount returns the number of containers deferred by the failure
+// budget in the current window (the deferred containers gauge).
+func (t *cgFindTracker) deferredCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.deferredNow)
+}
+
+// retryTarget identifies a failed container due for a fast retry.
+type retryTarget struct {
+	podID       PodID
+	containerID string
+}
+
+// dueRetries returns the containers with a recorded findCgroupID failure whose
+// backoff expired (or that never entered backoff), i.e. the containers the
+// fast retry tick should reprocess. The returned list is a snapshot: the
+// tracker lock is released before the callers process the pods.
+func (t *cgFindTracker) dueRetries() []retryTarget {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := t.now()
+	targets := make([]retryTarget, 0, len(t.failures))
+	for key, st := range t.failures {
+		if now.Before(st.backoffUntil) {
+			continue
+		}
+		podIDStr, containerID, ok := strings.Cut(key, "/")
+		if !ok {
+			continue
+		}
+		podID, err := uuid.Parse(podIDStr)
+		if err != nil {
+			continue
+		}
+		targets = append(targets, retryTarget{podID: PodID(podID), containerID: containerID})
+	}
+	return targets
+}
+
 // prune drops stale bookkeeping (containers whose pods are long gone) so the
 // tracker maps do not grow with pod churn.
 func (t *cgFindTracker) prune() {
@@ -324,13 +437,22 @@ func (m *state) StartReconcile(ctx context.Context, src PodSource) {
 		"interval", m.reconcileCfg.Interval,
 		"failure-budget", m.reconcileCfg.FailureBudget,
 		"backoff-threshold", m.reconcileCfg.BackoffThreshold,
-		"backoff-duration", m.reconcileCfg.BackoffDuration)
+		"backoff-duration", m.reconcileCfg.BackoffDuration,
+		"backoff-ladder", m.reconcileCfg.BackoffLadder,
+		"retry-interval", m.reconcileCfg.RetryInterval)
 	go m.reconcileLoop(ctx, src)
 }
 
 func (m *state) reconcileLoop(ctx context.Context, src PodSource) {
 	ticker := time.NewTicker(m.reconcileCfg.Interval)
 	defer ticker.Stop()
+
+	retryInterval := m.reconcileCfg.RetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultRetryInterval
+	}
+	retryTicker := time.NewTicker(retryInterval)
+	defer retryTicker.Stop()
 
 	for {
 		select {
@@ -339,6 +461,37 @@ func (m *state) reconcileLoop(ctx context.Context, src PodSource) {
 			return
 		case <-ticker.C:
 			m.reconcileRound(ctx, src)
+		case <-retryTicker.C:
+			m.reconcileDueRetries(ctx, src)
+		}
+	}
+}
+
+// reconcileDueRetries is the fast retry tick: it reprocesses only the
+// containers with a recorded findCgroupID failure whose backoff expired. The
+// race the retries repair is seconds-wide (the container cgroup appears
+// shortly after the pod event), so waiting for the next full reconcile round
+// would leave a multi-minute gap. Retries go through the regular
+// reconcilePodHandler (same state.mu critical section, same deletion-race
+// guard) and through the addPodContainers canAttempt gate (same failure
+// budget and backoff accounting), so a burst of retries cannot turn into
+// unbounded cgroup tree walks.
+func (m *state) reconcileDueRetries(ctx context.Context, src PodSource) {
+	for _, tgt := range m.cgFindTracker.dueRetries() {
+		if ctx.Err() != nil {
+			return
+		}
+		pod := src.GetPodByUID(types.UID(tgt.podID.String()))
+		if pod == nil {
+			// the pod is gone from the informer store: the tracker entry is
+			// pruned by the next reconcile round
+			continue
+		}
+		if err := m.reconcilePodHandler(pod, src); err != nil {
+			m.log.Warn("policyfilter, reconcile: retry UpdatePod failed",
+				logfields.Error, err,
+				"pod-id", tgt.podID,
+				"container-id", tgt.containerID)
 		}
 	}
 }
@@ -371,6 +524,7 @@ func (m *state) reconcileRound(ctx context.Context, src PodSource) {
 		policyfiltermetrics.ReconcileFailuresInc()
 	}
 	policyfiltermetrics.ReconcileBackoffContainersSet(m.cgFindTracker.backoffCount())
+	policyfiltermetrics.ReconcileDeferredContainersSet(m.cgFindTracker.deferredCount())
 }
 
 // reconcilePodHandler re-processes a single pod during a reconcile round.

@@ -122,11 +122,31 @@ var (
 		"The number of containers currently in reconcile backoff due to consecutive container cgroup id lookup failures.",
 		nil, nil, nil,
 	), nil)
+
+	// ReconcileReregistrationsMetrics counts containers that got registered
+	// through a reconcile retry after a previous findCgroupID failure, i.e.
+	// the races the reconcile loop actually repaired: a flat zero means the
+	// retry path never succeeded.
+	PolicyFilterReconcileReregistrationsMetrics = metrics.MustNewCounter(metrics.NewOpts(
+		consts.MetricsNamespace, "", "policyfilter_reconcile_reregistrations_total",
+		"The total number of containers that got registered through a reconcile retry after a previous container cgroup id lookup failure.",
+		nil, nil, nil,
+	), nil)
+
+	// ReconcileDeferredContainersMetrics is the gauge of containers currently
+	// deferred by the fs-traversal failure budget (waiting to be retried in a
+	// later window).
+	PolicyFilterReconcileDeferredContainersMetrics = metrics.MustNewGauge(metrics.NewOpts(
+		consts.MetricsNamespace, "", "policyfilter_reconcile_deferred_containers",
+		"The number of containers currently deferred by the reconcile failure budget, waiting to be retried in a later window.",
+		nil, nil, nil,
+	), nil)
 )
 
 func RegisterMetrics(group metrics.Group) {
 	group.MustRegister(PolicyFilterOpMetrics, PolicyFilterHookContainerNameMissingMetrics, PolicyFilterHookContainerImageMissingMetrics,
-		PolicyFilterReconcileFailuresMetrics, PolicyFilterReconcileBackoffContainersMetrics)
+		PolicyFilterReconcileFailuresMetrics, PolicyFilterReconcileBackoffContainersMetrics,
+		PolicyFilterReconcileReregistrationsMetrics, PolicyFilterReconcileDeferredContainersMetrics)
 }
 
 func OpInc(subsys Subsys, op Operation, err string) {
@@ -155,4 +175,20 @@ func GetReconcileFailures() prometheus.Counter {
 
 func GetReconcileBackoffContainers() prometheus.Gauge {
 	return PolicyFilterReconcileBackoffContainersMetrics.WithLabelValues()
+}
+
+func ReconcileReregistrationsInc() {
+	GetReconcileReregistrations().Inc()
+}
+
+func ReconcileDeferredContainersSet(n int) {
+	GetReconcileDeferredContainers().Set(float64(n))
+}
+
+func GetReconcileReregistrations() prometheus.Counter {
+	return PolicyFilterReconcileReregistrationsMetrics.WithLabelValues()
+}
+
+func GetReconcileDeferredContainers() prometheus.Gauge {
+	return PolicyFilterReconcileDeferredContainersMetrics.WithLabelValues()
 }

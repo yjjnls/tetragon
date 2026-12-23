@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/tetragon/pkg/labels"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/metrics/policyfiltermetrics"
+	"github.com/cilium/tetragon/pkg/sensors/program"
 )
 
 // fakeCgFinder is a cgidFinder stub counting findCgroupID calls, always
@@ -82,9 +83,21 @@ func (s *fakePodSource) GetPodByUID(podUID k8stypes.UID) *v1.Pod {
 	return nil
 }
 
-// newReconcileTestState builds a state without a bpf map. The tests must not
-// drive code paths that update the maps (they only exercise registration
-// deferral/skip paths that return before any map update).
+// fakeTestPfMap returns a PfMap with zero-valued bpf map handles: the map
+// lookups of the registration path fail with a marshal error, which
+// addPodContainers treats as a non-fatal WARN. This lets the tests drive the
+// successful registration path (container registration, reregistrations
+// metric) without bpffs.
+func fakeTestPfMap() PfMap {
+	return PfMap{
+		policyMap: &program.Map{MapHandle: &ebpf.Map{}},
+		cgroupMap: &program.Map{MapHandle: &ebpf.Map{}},
+	}
+}
+
+// newReconcileTestState builds a state with a fake (always failing) policy
+// map: the registration paths can be driven, the map updates error out as
+// non-fatal WARNs and never touch bpffs.
 func newReconcileTestState(t *testing.T, finder cgidFinder, cfg ReconcileConfig) *state {
 	lc := &tlog{T: t}
 	log := slog.New(slog.NewTextHandler(lc, nil))
@@ -98,6 +111,7 @@ func newReconcileTestState(t *testing.T, finder cgidFinder, cfg ReconcileConfig)
 		cgidFinder:    finder,
 		reconcileCfg:  cfg,
 		cgFindTracker: newCgFindTracker(cfg),
+		pfMap:         fakeTestPfMap(),
 	}
 }
 
@@ -540,4 +554,291 @@ func TestDelCgroupIDSMissingReverseEntry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, countMapKeys[uint8](t, inner))
 	require.Equal(t, 0, countMapKeys[uint32](t, outer))
+}
+
+// TestReconcileReregistrationsMetric: the reregistrations counter counts only
+// the containers that previously failed findCgroupID and then got registered
+// through a retry; a container registered on the first attempt does not count.
+func TestReconcileReregistrationsMetric(t *testing.T) {
+	finder := &fakeCgFinder{fail: true}
+	st := newReconcileTestState(t, finder, reconcileTestConfig(20))
+
+	podID := uuid.New()
+	_, pod, _ := testPodWithContainers("p1", podID, "ns1", 1)
+	src := &fakePodSource{pods: []*v1.Pod{pod}}
+
+	before := testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations())
+
+	// first attempt fails: the container stays unregistered
+	require.NoError(t, st.reconcilePodHandler(pod, src))
+	require.Empty(t, st.pods[0].containers)
+	require.Equal(t, before, testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations()))
+
+	// the race resolves: the retry succeeds and increments the counter
+	finder.mu.Lock()
+	finder.fail = false
+	finder.cgids = map[string]CgroupID{"cont-0-aaaaaaaa": 1000}
+	finder.mu.Unlock()
+
+	require.NoError(t, st.reconcilePodHandler(pod, src))
+	require.Len(t, st.pods[0].containers, 1)
+	require.Equal(t, CgroupID(1000), st.pods[0].containers[0].cgID)
+	require.Equal(t, before+1, testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations()))
+
+	// a pod whose container registers on the first attempt does not count
+	_, pod2, _ := testPodWithContainers("p2", uuid.New(), "ns1", 1)
+	src2 := &fakePodSource{pods: []*v1.Pod{pod2}}
+	require.NoError(t, st.reconcilePodHandler(pod2, src2))
+	require.Len(t, st.pods, 2)
+	require.Len(t, st.pods[1].containers, 1)
+	require.Equal(t, before+1, testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations()))
+}
+
+// TestCgFindTrackerBackoffLadder: once a container reaches the consecutive
+// failure threshold, the backoff follows the exponential ladder
+// 30s -> 1m -> 2m -> 5m -> 15m -> 30m (capped), and a success resets it.
+func TestCgFindTrackerBackoffLadder(t *testing.T) {
+	cfg := reconcileTestConfig(20)
+	cfg.BackoffLadder = []time.Duration{
+		30 * time.Second,
+		1 * time.Minute,
+		2 * time.Minute,
+		5 * time.Minute,
+		15 * time.Minute,
+		30 * time.Minute,
+	}
+	tr := newCgFindTracker(cfg)
+
+	now := time.Unix(1_700_000_000, 0)
+	tr.now = func() time.Time { return now }
+	podID := PodID(uuid.New())
+
+	// failures 1 and 2 (below the threshold): no backoff
+	for i := 0; i < 2; i++ {
+		require.True(t, tr.canAttempt(podID, "c1"))
+		tr.recordFailure(podID, "c1")
+		require.True(t, tr.canAttempt(podID, "c1"))
+	}
+	require.Equal(t, 0, tr.backoffCount())
+
+	// failure 3 (threshold): 30s backoff
+	require.True(t, tr.canAttempt(podID, "c1"))
+	tr.recordFailure(podID, "c1")
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(31 * time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// failure 4: 1m
+	tr.recordFailure(podID, "c1")
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(61 * time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// failure 5: 2m
+	tr.recordFailure(podID, "c1")
+	now = now.Add(2*time.Minute - time.Second)
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(2 * time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// failure 6: 5m
+	tr.recordFailure(podID, "c1")
+	now = now.Add(4 * time.Minute)
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(time.Minute + time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// failure 7: 15m
+	tr.recordFailure(podID, "c1")
+	now = now.Add(14 * time.Minute)
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(time.Minute + time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// failure 8: 30m (the last ladder entry, capped)
+	tr.recordFailure(podID, "c1")
+	now = now.Add(29 * time.Minute)
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(time.Minute + time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// failure 9: still the 30m cap
+	tr.recordFailure(podID, "c1")
+	now = now.Add(29 * time.Minute)
+	require.False(t, tr.canAttempt(podID, "c1"))
+	now = now.Add(time.Minute + time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// a success resets the ladder: the next failure starts without backoff
+	tr.recordSuccess(podID, "c1")
+	require.Equal(t, 0, tr.backoffCount())
+	require.True(t, tr.canAttempt(podID, "c1"))
+	tr.recordFailure(podID, "c1")
+	require.True(t, tr.canAttempt(podID, "c1"))
+	tr.recordFailure(podID, "c1")
+	require.True(t, tr.canAttempt(podID, "c1"))
+	tr.recordFailure(podID, "c1")
+	require.False(t, tr.canAttempt(podID, "c1")) // 30s again
+	now = now.Add(31 * time.Second)
+	require.True(t, tr.canAttempt(podID, "c1"))
+
+	// the BackoffDuration cap clamps the ladder
+	cfg2 := reconcileTestConfig(20)
+	cfg2.BackoffDuration = 45 * time.Second
+	cfg2.BackoffLadder = []time.Duration{30 * time.Second, time.Minute}
+	tr2 := newCgFindTracker(cfg2)
+	tr2.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		require.True(t, tr2.canAttempt(podID, "c1"))
+		tr2.recordFailure(podID, "c1")
+	}
+	require.False(t, tr2.canAttempt(podID, "c1")) // 30s
+	now = now.Add(31 * time.Second)
+	require.True(t, tr2.canAttempt(podID, "c1"))
+	// failure 4: ladder entry 1m clamped to the 45s cap
+	tr2.recordFailure(podID, "c1")
+	now = now.Add(44 * time.Second)
+	require.False(t, tr2.canAttempt(podID, "c1"))
+	now = now.Add(2 * time.Second)
+	require.True(t, tr2.canAttempt(podID, "c1"))
+}
+
+// TestCgFindTrackerDueRetries: the fast retry picks up only the containers
+// with a recorded failure whose backoff expired; a container still in backoff
+// is not retried.
+func TestCgFindTrackerDueRetries(t *testing.T) {
+	tr := newCgFindTracker(reconcileTestConfig(20))
+
+	now := time.Unix(1_700_000_000, 0)
+	tr.now = func() time.Time { return now }
+	podID := PodID(uuid.New())
+
+	// c1: a single failure, no backoff yet -> due
+	require.True(t, tr.canAttempt(podID, "c1"))
+	tr.recordFailure(podID, "c1")
+
+	// c2: reached the backoff threshold -> in backoff, not due
+	for i := 0; i < 3; i++ {
+		require.True(t, tr.canAttempt(podID, "c2"))
+		tr.recordFailure(podID, "c2")
+	}
+
+	targets := tr.dueRetries()
+	require.Len(t, targets, 1)
+	require.Equal(t, "c1", targets[0].containerID)
+	require.Equal(t, podID, targets[0].podID)
+
+	// the backoff expires: c2 becomes due as well (the test config uses the
+	// constant BackoffDuration backoff, empty ladder)
+	now = now.Add(30*time.Minute + time.Second)
+	targets = tr.dueRetries()
+	require.Len(t, targets, 2)
+
+	// a success removes the container from the retry set
+	tr.recordSuccess(podID, "c1")
+	targets = tr.dueRetries()
+	require.Len(t, targets, 1)
+	require.Equal(t, "c2", targets[0].containerID)
+}
+
+// TestReconcileDueRetriesFastRetry: the fast retry tick reprocesses the failed
+// containers whose backoff expired through the regular pod handler, without
+// waiting for the 5m reconcile round, and registers them once the cgroup
+// appears.
+func TestReconcileDueRetriesFastRetry(t *testing.T) {
+	finder := &fakeCgFinder{fail: true}
+	st := newReconcileTestState(t, finder, reconcileTestConfig(20))
+
+	now := time.Unix(1_700_000_000, 0)
+	tracker := st.cgFindTracker
+	tracker.now = func() time.Time { return now }
+
+	podID := uuid.New()
+	_, pod, _ := testPodWithContainers("p1", podID, "ns1", 2)
+	src := &fakePodSource{pods: []*v1.Pod{pod}}
+
+	before := testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations())
+
+	// initial attempt fails: both containers are due for the fast retry
+	require.NoError(t, st.reconcilePodHandler(pod, src))
+	require.Equal(t, 2, finder.callCount())
+
+	targets := tracker.dueRetries()
+	require.Len(t, targets, 2)
+
+	// the race resolves; the fast retry registers the containers
+	finder.mu.Lock()
+	finder.fail = false
+	finder.cgids = map[string]CgroupID{"cont-0-aaaaaaaa": 1000, "cont-1-aaaaaaaa": 1001}
+	finder.mu.Unlock()
+
+	now = now.Add(5 * time.Second)
+	st.reconcileDueRetries(context.Background(), src)
+
+	require.Len(t, st.pods[0].containers, 2)
+	require.Equal(t, 4, finder.callCount())
+	require.Equal(t, before+2, testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations()))
+	require.Equal(t, 0, tracker.failureCount())
+	require.Empty(t, tracker.dueRetries())
+
+	// a failure of a pod that left the informer store is not retried (the
+	// handler would skip it): no pod state is re-created
+	goneID := PodID(uuid.New())
+	require.True(t, tracker.canAttempt(goneID, "gone"))
+	tracker.recordFailure(goneID, "gone")
+	st.reconcileDueRetries(context.Background(), src)
+	require.Len(t, st.pods, 1)
+	require.Equal(t, 1, tracker.failureCount())
+}
+
+// TestReconcileDeferredGauge: the deferred containers gauge reports the
+// containers deferred by the failure budget; it resets when the window rolls
+// over and drains once the containers register.
+func TestReconcileDeferredGauge(t *testing.T) {
+	cfg := reconcileTestConfig(2) // budget of 2 per 5m window
+	finder := &fakeCgFinder{fail: true}
+	st := newReconcileTestState(t, finder, cfg)
+
+	now := time.Unix(1_700_000_000, 0)
+	tracker := st.cgFindTracker
+	tracker.now = func() time.Time { return now }
+
+	podID := uuid.New()
+	_, pod, _ := testPodWithContainers("p1", podID, "ns1", 3)
+	src := &fakePodSource{pods: []*v1.Pod{pod}}
+
+	before := testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations())
+
+	// round 1: budget 2 -> 2 failures recorded, 1 container deferred
+	st.reconcileRound(context.Background(), src)
+	require.Equal(t, 2, finder.callCount())
+	require.Equal(t, 2, tracker.failureCount())
+	require.Equal(t, 1, tracker.deferredCount())
+	require.Equal(t, float64(1), testutil.ToFloat64(policyfiltermetrics.GetReconcileDeferredContainers()))
+	require.Equal(t, float64(0), testutil.ToFloat64(policyfiltermetrics.GetReconcileBackoffContainers()))
+
+	// round 2 in the next window: the budget is refilled, the deferred
+	// container is still deferred after the 2 attempts
+	now = now.Add(6 * time.Minute)
+	st.reconcileRound(context.Background(), src)
+	require.Equal(t, 4, finder.callCount())
+	require.Equal(t, 1, tracker.deferredCount())
+	require.Equal(t, float64(1), testutil.ToFloat64(policyfiltermetrics.GetReconcileDeferredContainers()))
+
+	// round 3: the cgroup appears; all containers register and the deferred
+	// set drains. Only the 2 previously failed containers count as
+	// reregistrations.
+	finder.mu.Lock()
+	finder.fail = false
+	finder.cgids = map[string]CgroupID{"cont-0-aaaaaaaa": 1000, "cont-1-aaaaaaaa": 1001, "cont-2-aaaaaaaa": 1002}
+	finder.mu.Unlock()
+
+	now = now.Add(6 * time.Minute)
+	st.reconcileRound(context.Background(), src)
+	require.Len(t, st.pods[0].containers, 3)
+	require.Equal(t, 0, tracker.failureCount())
+	require.Equal(t, 0, tracker.deferredCount())
+	require.Equal(t, float64(0), testutil.ToFloat64(policyfiltermetrics.GetReconcileDeferredContainers()))
+	require.Equal(t, float64(0), testutil.ToFloat64(policyfiltermetrics.GetReconcileBackoffContainers()))
+	require.Equal(t, before+2, testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations()))
 }
