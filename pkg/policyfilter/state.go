@@ -282,6 +282,13 @@ func newState(
 //revive:enable:unexported-return
 
 func (m *state) updatePodHandler(pod *v1.Pod) error {
+	// fix.5 (2026-12-23): kata 运行时沙盒的业务容器跑在 VM 内, 宿主 cgroupfs
+	// 没有其 scope (只有 shim scope, 不对应 kubelet 容器) → findCgroupID 永远
+	// 失败。整体跳过: 不注册 / 不 WARN / 不进背避与失败预算 (否则对账/背避在
+	// 这个不可注册群体上永久空转)。kata 审计由 VM 内采集另案 (社区 #1055 无现成件)。
+	if katy := pod.Spec.RuntimeClassName; katy != nil && *katy == "kata" {
+		return nil
+	}
 	containerIDs := podhelpers.PodContainersIDs(pod)
 	containerInfo := podhelpers.PodContainersInfo(pod)
 	podID, err := uuid.Parse(string(pod.UID))

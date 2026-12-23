@@ -842,3 +842,24 @@ func TestReconcileDeferredGauge(t *testing.T) {
 	require.Equal(t, float64(0), testutil.ToFloat64(policyfiltermetrics.GetReconcileBackoffContainers()))
 	require.Equal(t, before+2, testutil.ToFloat64(policyfiltermetrics.GetReconcileReregistrations()))
 }
+
+// TestKataPodSkipped: fix.5 (2026-12-23) — pods of the kata VM runtime have
+// no cgroup scope on the host; policyfilter must skip them entirely: no
+// registration, no cgroup lookup attempt, no failure bookkeeping (no WARN /
+// backoff / budget drain).
+func TestKataPodSkipped(t *testing.T) {
+	finder := &fakeCgFinder{}
+	st := newReconcileTestState(t, finder, reconcileTestConfig(20))
+
+	rc := "kata"
+	podID := uuid.New()
+	tp := &testPod{name: "kata1", id: podID, namespace: "ns1"}
+	pod := tp.Pod()
+	pod.Spec.RuntimeClassName = &rc
+
+	src := &fakePodSource{pods: []*v1.Pod{pod}}
+	require.NoError(t, st.updatePodHandler(pod))
+	require.NoError(t, st.reconcilePodHandler(pod, src))
+	require.Len(t, st.pods, 0)
+	require.Equal(t, 0, finder.callCount())
+}

@@ -538,6 +538,11 @@ func (m *state) reconcileRound(ctx context.Context, src PodSource) {
 // later resync, the zombie entry and its cgroup ids would stay in the maps
 // forever.
 func (m *state) reconcilePodHandler(pod *v1.Pod, src PodSource) error {
+	// fix.5: kata 沙盒整体跳过 (宿主无 cgroup scope, 永远注册不上; 见
+	// updatePodHandler 注释) —— 对账也不碰它。
+	if katy := pod.Spec.RuntimeClassName; katy != nil && *katy == "kata" {
+		return nil
+	}
 	podID, err := uuid.Parse(string(pod.UID))
 	if err != nil {
 		m.log.Warn("policyfilter, reconcile: failed to parse pod id", logfields.Error, err, "pod-id", pod.UID)
