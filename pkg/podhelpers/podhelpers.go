@@ -21,7 +21,11 @@ func podForAllContainers(pod *v1.Pod, fn func(c *v1.ContainerStatus)) {
 		}
 	}
 
-	run(pod.Status.InitContainerStatuses)
+	// fix.6 (2026-12-23): init 容器 (execd-installer 等 bootstrap 进程, 秒级
+	// 即 terminated) 不参与注册/cgidmap —— 它们的 cgroup scope 找不到/很快
+	// 消失, 会让 policyfilter 打 WARN 并留下永久失败项 (每个新沙盒 1 条),
+	// 同 kata 一样是永久噪声组 (2026-12-23 test2 churn 实测 4/4 WARN 皆为
+	// init 容器)。业务容器 (ContainersStatuses) 不受影响。
 	run(pod.Status.ContainerStatuses)
 	run(pod.Status.EphemeralContainerStatuses)
 }

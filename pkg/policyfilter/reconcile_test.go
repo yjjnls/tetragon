@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/tetragon/pkg/labels"
 	"github.com/cilium/tetragon/pkg/logger"
 	"github.com/cilium/tetragon/pkg/metrics/policyfiltermetrics"
+	"github.com/cilium/tetragon/pkg/podhelpers"
 	"github.com/cilium/tetragon/pkg/sensors/program"
 )
 
@@ -862,4 +863,25 @@ func TestKataPodSkipped(t *testing.T) {
 	require.NoError(t, st.reconcilePodHandler(pod, src))
 	require.Len(t, st.pods, 0)
 	require.Equal(t, 0, finder.callCount())
+}
+
+// TestInitContainerSkipped: fix.6 (2026-12-23) — init containers (short-lived
+// bootstrap like execd-installer) must not be enumerated by PodContainersIDs
+// (their cgroup scope is absent/short-lived; would WARN + leave a permanent
+// tracker key per new sandbox).
+func TestInitContainerSkipped(t *testing.T) {
+	tp := &testPod{name: "p1", id: uuid.New(), namespace: "ns1",
+		containers: []testContainer{{name: "sandbox", id: "cont1", cgID: 100}},
+	}
+	pod := tp.Pod()
+	pod.Status.InitContainerStatuses = append(pod.Status.InitContainerStatuses, v1.ContainerStatus{
+		Name:        "execd-installer",
+		ContainerID: "containerd://init1",
+		State: v1.ContainerState{
+			Running: &v1.ContainerStateRunning{},
+		},
+	})
+	ids := podhelpers.PodContainersIDs(pod)
+	require.Len(t, ids, 1)
+	require.Equal(t, "cont1", ids[0])
 }
